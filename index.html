@@ -429,7 +429,7 @@ const $=s=>document.querySelector(s);
 const S=v=>v==null?'':String(v).trim();
 const esc=v=>S(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const reduce=matchMedia('(prefers-reduced-motion: reduce)').matches;
-const LET='ABCD',KEY='samvaad.v3',GOALS=[3,5,10,15],SIZES=[5,10,20,0],SPRINT_MS=30000,SPRINT_N=10,INT=[0,1,3,7,14,30];
+const LET='ABCD',KEY='samvaad.v3',SIZES=[5,10,20,0],SPRINT_MS=30000,SPRINT_N=10,INT=[0,1,3,7,14,30];
 
 /* ---------- icons ---------- */
 const P={
@@ -534,7 +534,7 @@ const hadLS=!!readJSON(KEY,null);let mirrorOK=hadLS,snap='';
 const IDB={open(){return new Promise((r,j)=>{const q=indexedDB.open('nitya',1);q.onupgradeneeded=()=>q.result.createObjectStore('kv');q.onsuccess=()=>r(q.result);q.onerror=()=>j(q.error)})},async set(v){try{const d=await this.open();d.transaction('kv','readwrite').objectStore('kv').put(v,'db')}catch(_){}},async get(){try{const d=await this.open();return await new Promise(r=>{const q=d.transaction('kv').objectStore('kv').get('db');q.onsuccess=()=>r(q.result);q.onerror=()=>r(null)})}catch(_){return null}}};
 let UC=null,UM=null,UK=null;
 function dirty(){UC=null;UM=null;UK=null}
-const db={items:[],saved:new Set(),seen:new Set(),read:new Set(),srs:{},qsrs:{},daily:{},theme:null,goal:3,size:10,resume:'',lastBackup:0,flags:{}};
+const db={items:[],saved:new Set(),seen:new Set(),read:new Set(),srs:{},qsrs:{},daily:{},theme:null,goal:1,size:10,resume:'',lastBackup:0,flags:{}};
 (function load(){
  let st=readJSON(KEY,null);
  if(!st||typeof st!=='object'){
@@ -550,12 +550,12 @@ const db={items:[],saved:new Set(),seen:new Set(),read:new Set(),srs:{},qsrs:{},
  db.qsrs=cleanSrs(st.qsrs);
  db.daily=legacyDaily(st.daily);
  db.theme=st.theme||document.documentElement.dataset.theme;
- db.goal=GOALS.includes(Number(st.goal))?Number(st.goal):3;
+ db.goal=1; /* the daily goal is fixed: one new question */
  db.size=SIZES.includes(Number(st.size))?Number(st.size):10;
  db.resume=ids.has(st.resume)?st.resume:'';
  db.lastBackup=Number(st.lastBackup)||0;
  db.flags=st.flags&&typeof st.flags==='object'?st.flags:{};
- db.flags.g5=1;if(!db.flags.g3){db.flags.g3=1;db.goal=3} /* default daily goal is 3; applied once, you can still change it */
+ db.flags.g5=1;dqState(); /* daily-question streak: days before db.flags.dq.from keep the old rule (any answered question) */
  /* older progress: questions already answered start in the review cycle */
  for(const id of db.seen)if(ids.has(id)&&!db.srs[id])db.srs[id]={b:1,due:addDays(1),r:0,w:0,l:0};
  /* keywords that only had one question keep their progress at question level */
@@ -585,8 +585,38 @@ const recent=(a,b)=>(b.updatedOn||b.addedOn)-(a.updatedOn||a.addedOn);
 const buzz=ms=>{if(!reduce&&navigator.vibrate)try{navigator.vibrate(ms)}catch(_){}};
 const todayIds=()=>db.daily[todayKey()]?.ids||[];
 const todayCount=()=>todayIds().length;
-function markAnswered(id,ok){const k=todayKey();const d=db.daily[k]||(db.daily[k]={ids:[]});if(!d.ids.includes(id))d.ids.push(id);if(ok===true)d.r=(d.r||0)+1;else if(ok===false)d.w=(d.w||0)+1}
-function streak(){let s=0;for(let i=0;i<400;i++){const d=new Date();d.setDate(d.getDate()-i);const n=(db.daily[dateKey(d)]?.ids||[]).length;if(n>=db.goal)s++;else if(i===0)continue;else break}return s}
+function markAnswered(id,ok){const k=todayKey();const d=db.daily[k]||(db.daily[k]={ids:[]});if(!d.ids.includes(id))d.ids.push(id);if(ok===true)d.r=(d.r||0)+1;else if(ok===false)d.w=(d.w||0)+1;dqCheck(id)}
+/* ---- daily question: one NEW question a day; solving it is what keeps the streak ---- */
+function dqState(){
+ let q=db.flags.dq;
+ if(!q||typeof q!=='object')q=db.flags.dq={};
+ if(!/^\d{4}-\d{2}-\d{2}$/.test(S(q.from)))q.from=todayKey();
+ if(!q.days||typeof q.days!=='object')q.days={};
+ return q;
+}
+const dqDone=()=>!!dqState().days[todayKey()];
+/* a streak day: the daily question was solved; days before this feature existed still count with any answered question */
+function sday(k){const q=dqState();return !!q.days[k]||(k<q.from&&(db.daily[k]?.ids||[]).length>=1)}
+function dailyUnit(){
+ const q=dqState(),t=todayKey();
+ if(q.cur&&q.cur.date===t){const u=unitById(q.cur.uid);if(u)return u}
+ const us=allUnits();if(!us.length)return null;
+ const tried=new Set();
+ for(const x of db.items)if(db.srs[x.id]||db.seen.has(x.id)||kUnits(x.id).some(u=>db.qsrs[u.uid]))tried.add(x.id);
+ let kind='topic',pool=us.filter(u=>!tried.has(u.kid)&&!db.qsrs[u.uid]); /* 1. a keyword you have never attempted */
+ if(!pool.length){kind='question';pool=us.filter(u=>!db.qsrs[u.uid])} /* 2. an unattempted question of a known keyword */
+ let pick=chooseUnits(pool,1,0)[0];
+ if(!pick){kind='review';pick=chooseUnits(us,1,0)[0]||us[0]} /* 3. everything attempted: the most due one, so the streak is never blocked */
+ q.cur={date:t,uid:pick.uid,key:pick.key,kind};persistSoon();
+ return pick;
+}
+function dqCheck(id){
+ const q=dqState(),c=q.cur,t=todayKey();
+ if(!c||c.date!==t||q.days[t])return;
+ const u=unitById(id);
+ if(id===c.uid||(u&&c.key&&u.key===c.key))q.days[t]=1;
+}
+function streak(){let s=0;for(let i=0;i<400;i++){const d=new Date();d.setDate(d.getDate()-i);if(sday(dateKey(d)))s++;else if(i===0)continue;else break}return s}
 
 /* spaced repetition: boxes 0-5, review gaps of 0,1,3,7,14,30 days */
 const isDue=id=>{const t=todayKey(),us=kUnits(id);if(us.some(u=>db.qsrs[u.uid]))return us.some(u=>{const s=db.qsrs[u.uid];return !!s&&s.due<=t});const s=db.srs[id];return !!s&&s.due<=t};
@@ -808,13 +838,13 @@ function kotd(){
 function statsData(){
  const g=db.goal,keys=Object.keys(db.daily).sort(),N=k=>(db.daily[k]?.ids||[]).length;
  let best=0,run=0,prev=null;
- for(const k of keys){if(N(k)>=g){run=prev&&dn(k)-dn(prev)===1?run+1:1;prev=k;best=Math.max(best,run)}}
+ for(const k of keys){if(sday(k)){run=prev&&dn(k)-dn(prev)===1?run+1:1;prev=k;best=Math.max(best,run)}}
  let bd=0,bdd='';for(const k of keys){const n=N(k);if(n>bd){bd=n;bdd=k}}
  const sum=(from,len)=>{let t=0;for(let i=from;i<from+len;i++){const d=new Date();d.setDate(d.getDate()-i);t+=N(dateKey(d))}return t};
  let bw=0;for(const k of keys){let t=0;for(let i=0;i<7;i++){const d=new Date(k+'T00:00:00');d.setDate(d.getDate()-i);t+=N(dateKey(d))}bw=Math.max(bw,t)}
  const w=sum(0,7),pw=sum(7,7),m=sum(0,30),pm=sum(30,30);
  let act=0,r7=0,w7=0;for(let i=0;i<30;i++){const d=new Date();d.setDate(d.getDate()-i);const e=db.daily[dateKey(d)];if(e&&e.ids.length)act++;if(i<7&&e){r7+=e.r||0;w7+=e.w||0}}
- const runs=[];{let a=null,b=null,len=0;for(const k of keys){if(N(k)>=g){if(b&&dn(k)-dn(b)===1){len++;b=k}else{if(len)runs.push({len,a,b});a=k;b=k;len=1}}}if(len)runs.push({len,a,b})}
+ const runs=[];{let a=null,b=null,len=0;for(const k of keys){if(sday(k)){if(b&&dn(k)-dn(b)===1){len++;b=k}else{if(len)runs.push({len,a,b});a=k;b=k;len=1}}}if(len)runs.push({len,a,b})}
  const tk=todayKey(),yk=dateKey(new Date(Date.now()-864e5));
  const top3=runs.map(r=>({...r,cur:r.b===tk||r.b===yk})).sort((x,y)=>y.len-x.len||(y.b>x.b?1:-1)).slice(0,3);
  const sk=streak(),old=db.flags.rec||{},rec={s:Math.max(old.s||0,best,sk),d:Math.max(old.d||0,bd),dd:bd>=(old.d||0)?bdd:old.dd,w:Math.max(old.w||0,bw)};
@@ -832,8 +862,8 @@ function heatHTML(){
  for(let d=new Date(ra);d<=rb;d.setDate(d.getDate()+1)){const c=new Date(d),k=dateKey(c),fut=c>T;days.push({d:c,k,n:fut?0:N(k),i:Math.round((T-c)/864e5),fut})}
  let prev=0;for(let d=new Date(pa);d<=pb;d.setDate(d.getDate()+1))prev+=N(dateKey(d));
  const earliest=Object.keys(db.daily).filter(k=>N(k)>0).sort()[0]||todayKey(),lim=new Date(T.getFullYear()-5,T.getMonth(),T.getDate()),canPrev=ra>lim,len=days.length;
- const tot=days.reduce((a,x)=>a+x.n,0),act=days.filter(x=>x.n>0).length,hit=days.filter(x=>x.n>=g).length,bd=days.reduce((a,x)=>x.n>a.n?x:a,{n:0,k:''});
- let bs=0,run=0;for(const x of days){run=x.n>=g?run+1:0;bs=Math.max(bs,run)}
+ const tot=days.reduce((a,x)=>a+x.n,0),act=days.filter(x=>x.n>0).length,hit=days.filter(x=>sday(x.k)).length,bd=days.reduce((a,x)=>x.n>a.n?x:a,{n:0,k:''});
+ let bs=0,run=0;for(const x of days){run=sday(x.k)?run+1:0;bs=Math.max(bs,run)}
  const pad=days[0].d.getDay(),fmt=(d,o)=>d.toLocaleDateString(undefined,o);
  const cell=x=>{if(x.fut)return `<span class="hc e">${heatR==='week'?`<small>${esc(fmt(x.d,{weekday:'short'}))}</small>`:heatR==='month'?`<small>${x.d.getDate()}</small>`:''}</span>`;const l=hlv(x.n,g),cls=`hc h${l} ${x.i===0?'td':''} ${heatSel===x.k?'sel':''}`,lab=`${fmt(x.d,{weekday:'short',day:'numeric',month:'short'})}: ${x.n} question${x.n===1?'':'s'}`;
   const inner=heatR==='week'?`<small>${esc(fmt(x.d,{weekday:'short'}))}</small>${x.n}`:heatR==='month'?`<small>${x.d.getDate()}</small>`:'';
@@ -844,7 +874,7 @@ function heatHTML(){
   grid=`<div class="hscroll" data-tc="${Math.floor((pad+Math.max(0,days.findIndex(x=>x.i===0)))/7)}" data-off="${heatOff}" tabindex="0" aria-label="Year of activity, scrolls sideways"><div style="width:${cols*13}px"><div class="hmon" style="grid-template-columns:repeat(${cols},11px)">${labs.map(l=>`<span>${esc(l)}</span>`).join('')}</div><div class="hgrid y" style="grid-template-columns:repeat(${cols},11px)">${Array(pad).fill('<span class="hc e"></span>').join('')}${days.map(cell).join('')}</div></div></div>`}
  else if(heatR==='month')grid=`<div class="hgrid m">${Array(pad).fill('<span class="hc e"></span>').join('')}${days.map(cell).join('')}</div>`;
  else grid=`<div class="hgrid w">${days.map(cell).join('')}</div>`;
- const sel=days.find(x=>x.k===heatSel),cap=sel?`<b>${esc(fmt(sel.d,{weekday:'long',day:'numeric',month:'long'}))}</b> · ${sel.n} question${sel.n===1?'':'s'}${sel.n>=g?' · goal met':sel.n?` · ${g-sel.n} short of goal`:''}`:'Tap a day for details.';
+ const sel=days.find(x=>x.k===heatSel),cap=sel?`<b>${esc(fmt(sel.d,{weekday:'long',day:'numeric',month:'long'}))}</b> · ${sel.n} question${sel.n===1?'':'s'}${sday(sel.k)?' · streak day':''}`:'Tap a day for details.';
  const d=tot-prev,unit=heatR==='week'?'previous week':heatR==='month'?'previous month':'previous year',nm=heatR==='week'?'this week':heatR==='month'?'this month':'this year';
  const fm=(x,o)=>x.toLocaleDateString(undefined,o),mo=x=>fm(x,{month:'short'}),label=heatR==='week'?(ra.getMonth()===rb.getMonth()?`${ra.getDate()}–${rb.getDate()} ${mo(rb)}`:`${ra.getDate()} ${mo(ra)} – ${rb.getDate()} ${mo(rb)}`)+(rb.getFullYear()!==T.getFullYear()?' '+rb.getFullYear():''):heatR==='month'?fm(ra,{month:'long',year:'numeric'}):String(ra.getFullYear());
  const nav=`<div class="hnav"><button class="ibtn" data-act="heat-nav" data-v="-1" ${canPrev?'':'disabled'} aria-label="Previous ${heatR}"><span style="display:inline-flex;transform:rotate(180deg)">${ic('chr',20)}</span></button><div class="hlab"><b>${esc(label)}</b>${heatOff<0?`<button class="btn quiet xs" data-act="heat-nav" data-v="0">Today</button>`:''}</div><button class="ibtn" data-act="heat-nav" data-v="1" ${heatOff<0?'':'disabled'} aria-label="Next ${heatR}">${ic('chr',20)}</button></div>`;
@@ -855,9 +885,9 @@ function heatHTML(){
  <div class="hcap" aria-live="polite">${cap}</div>
  <div class="hleg">Less<i></i><i class="h1"></i><i class="h2"></i><i class="h3"></i><i class="h4"></i>More</div>
  </div></div>
- <div class="group" style="margin-top:12px"><div class="rec3"><div><b>${tot}</b><span>Solved</span></div><div><b>${act}</b><span>Active days</span></div><div><b>${hit}</b><span>Goal days</span></div></div>
+ <div class="group" style="margin-top:12px"><div class="rec3"><div><b>${tot}</b><span>Solved</span></div><div><b>${act}</b><span>Active days</span></div><div><b>${hit}</b><span>Streak days</span></div></div>
  <div class="mrow"><div class="l">Best day<small>${bd.n?esc(fmt(new Date(bd.k+'T00:00:00'),{weekday:'short',day:'numeric',month:'short'})):'No activity yet'}</small></div><div class="v">${bd.n}</div></div>
- <div class="mrow"><div class="l">Longest streak<small>Days in a row at ${g}+ questions</small></div><div class="v">${bs}</div></div>
+ <div class="mrow"><div class="l">Longest streak<small>Days in a row with the daily question</small></div><div class="v">${bs}</div></div>
  <div class="mrow"><div class="l">Average per active day<small>In ${nm}</small></div><div class="v">${act?(tot/act).toFixed(1):'–'}</div></div>
  <div class="mrow"><div class="l">Compared with ${unit}<small>${prev} solved then</small></div><div class="v">${d>0?'+'+d:d<0?String(d):'0'}<span class="delta ${d>0?'up':d<0?'dn':'eq'}">${d>0?'▲ ahead':d<0?'▼ behind':'level'}</span></div></div>
  </div>`;
@@ -867,8 +897,8 @@ function statsHTML(){
  if(z.sk>0&&z.sk>=rec.s){nudge=z.sk===rec.s&&rec.s===1?'Your streak has started. Come back tomorrow to make it two.':`You’re on your longest streak ever, ${z.sk} day${z.sk===1?'':'s'}. Keep it alive.`;win=true}
  else if(z.today>0&&z.today>=rec.d){nudge=`New personal best today: ${z.today} questions!`;win=true}
  else if(z.sk>0&&z.sk<rec.s)nudge=`${rec.s+1-z.sk} more day${rec.s+1-z.sk===1?'':'s'} to beat your best streak of ${rec.s}.`;
- else if(rec.s>0)nudge=`Your best streak is ${rec.s} day${rec.s===1?'':'s'}. Reach your daily goal today to start a new one.`;
- else nudge=`Answer ${z.g} question${z.g===1?'':'s'} today to start your first streak.`;
+ else if(rec.s>0)nudge=`Your best streak is ${rec.s} day${rec.s===1?'':'s'}. Solve today’s question to start a new one.`;
+ else nudge='Solve today’s question to start your first streak.';
  if(!win&&rec.d>0&&z.today<rec.d&&z.today>0&&rec.d-z.today<=10)nudge+=` ${rec.d+1-z.today} more today beats your best day (${rec.d}).`;
  else if(!win&&z.w>0&&rec.w>z.w&&rec.w-z.w<=15)nudge+=` ${rec.w+1-z.w} more this week beats your record week (${rec.w}).`;
  const mx=Math.max(1,rec.d,z.g,...z.hist.map(h=>h.n)),goalPct=z.g/mx*100;
@@ -880,13 +910,11 @@ function statsHTML(){
  </div>`;
 }
 function viewHome(){
- const n=todayCount(),goal=db.goal,pct=Math.min(1,n/goal),C=2*Math.PI*42,sk=streak(),done=n>=goal,rem=Math.max(0,goal-n);
- const days=[];for(let i=6;i>=0;i--){const d=new Date();d.setDate(d.getDate()-i);days.push({l:d.toLocaleDateString(undefined,{weekday:'narrow'}),done:(db.daily[dateKey(d)]?.ids||[]).length>=goal,today:i===0})}
+ const du=dailyUnit(),done=dqDone(),pct=done?1:0,C=2*Math.PI*42,sk=streak();
+ const days=[];for(let i=6;i>=0;i--){const d=new Date();d.setDate(d.getDate()-i);days.push({l:d.toLocaleDateString(undefined,{weekday:'narrow'}),done:sday(dateKey(d)),today:i===0})}
  const dark=document.documentElement.dataset.theme==='dark';
- const due=dueUnits().length,tot=totals(),k=kotd(),res=db.resume&&byId(db.resume);
- const pk=db.items.length?pickSmart(done?5:rem):[];
- const nd=pk.filter(u=>{const s=db.qsrs[u.uid];return s&&s.due<=todayKey()}).length,nn=pk.filter(u=>!db.qsrs[u.uid]).length;
- const mixline=done?'Extra practice still strengthens recall.':[nd?`${nd} to revise`:'',nn?`${nn} new`:'',pk.length-nd-nn>0?`${pk.length-nd-nn} to reinforce`:''].filter(Boolean).join(', ')||'A mix picked for you';
+ const tot=totals(),k=kotd(),res=db.resume&&byId(db.resume);
+ const dk=(db.flags.dq&&db.flags.dq.cur&&db.flags.dq.cur.kind)||'',dqLine=!du?'':dk==='topic'?`New topic · ${du.x.subject}`:dk==='question'?`New question · ${du.x.subject}`:`Revision question · ${du.x.subject}`;
  const papers=uniq(db.items.map(x=>x.paper)).sort(paperSort);
  const cov=papers.map(p=>{const a=allUnits().filter(u=>u.x.paper===p);let m=0,l=0;for(const u of a){const s=db.qsrs[u.uid];if(s){if(s.b>=4)m++;else l++}}return {p,t:a.length,m,l}});
  const nudge=db.items.length>=5&&(!db.lastBackup||Date.now()-db.lastBackup>10*864e5);
@@ -896,16 +924,15 @@ function viewHome(){
  <button class="ibtn" data-act="theme" aria-label="Switch to ${dark?'light':'dark'} appearance">${ic(dark?'sun':'moon')}</button></div></div>
  ${db.items.length?`<section class="goal ${done?'done':''}" aria-label="Daily goal">
   <div class="goalrow">
-   <div class="ring"><svg width="96" height="96" viewBox="0 0 96 96" fill="none" stroke-width="9" stroke-linecap="round"><circle class="bg" cx="48" cy="48" r="42"/><circle class="fg" id="ringfg" cx="48" cy="48" r="42" stroke-dasharray="${C.toFixed(2)}" stroke-dashoffset="${C.toFixed(2)}" data-target="${(C*(1-pct)).toFixed(2)}"/></svg><b>${Math.min(n,goal)}</b></div>
-   <button class="gtext" data-act="goal-sheet" aria-label="Change daily goal"><div class="gtitle">${done?'Goal complete':'Daily goal'}${ic('chr',18)}</div><div class="gsub">${Math.min(n,goal)} of ${goal} questions</div><div class="gsub">${esc(mixline)}</div></button>
+   <div class="ring"><svg width="96" height="96" viewBox="0 0 96 96" fill="none" stroke-width="9" stroke-linecap="round"><circle class="bg" cx="48" cy="48" r="42"/><circle class="fg" id="ringfg" cx="48" cy="48" r="42" stroke-dasharray="${C.toFixed(2)}" stroke-dashoffset="${C.toFixed(2)}" data-target="${(C*(1-pct)).toFixed(2)}"/></svg><b>${done?1:0}</b></div>
+   <div class="gtext"><div class="gtitle">${done?'Today’s question done':'Question of the day'}</div><div class="gsub">${done?'Streak kept. See you tomorrow.':'Solve it to keep your streak going.'}</div><div class="gsub">${esc(dqLine)}</div></div>
   </div>
   <div class="days" role="img" aria-label="Last 7 days">${days.map(d=>`<div class="day ${d.done?'done':''} ${d.today?'today':''}"><i>${d.done?ic('check',16):''}</i>${d.l}</div>`).join('')}</div>
-  <button class="btn dark wide" data-act="daily">${done?'Practice more':n?'Continue today’s questions':'Start today’s questions'}</button>
+  <button class="btn dark wide" data-act="daily">${done?'Practice more':'Solve today’s question'}</button>
  </section>`:`<section class="goal"><div class="gtitle" style="margin-bottom:4px">Start with a keyword</div><p class="gsub" style="margin-bottom:16px">Paste your first keyword and notes. Nitya turns it into a card to read and a question to practice.</p><button class="btn dark wide" data-tab="add">Add a keyword</button></section>`}
  ${db.items.length?statsHTML()+heatHTML():''}
  ${recap()}
  ${!storageOK?`<p class="note">This viewer isn’t saving data between sessions. Use Add, then Backup to keep a copy.</p>`:''}
- ${due?`<div class="group" style="margin-top:14px"><div class="row"><span class="chipic t-due">${ic('refresh',20)}</span><div class="grow"><div class="t">${due} due for revision</div><div class="s">Revise before you forget</div></div><button class="btn dark xs" data-act="mode" data-m="due">Revise</button></div></div>`:''}
  ${(db.flags.queue||[]).length?`<div class="group" style="margin-top:14px"><div class="row"><span class="chipic t-due">${ic('clip',20)}</span><div class="grow"><div class="t">${(db.flags.queue||[]).length} keyword${(db.flags.queue||[]).length===1?'':'s'} waiting</div><div class="s">Generate their details and add them</div></div><button class="btn dark xs" data-act="open-queue">Open</button></div></div>`:''}
  ${k?`<h2 class="sec">Keyword of the day</h2><button class="kotd ${paperCls(k.paper)}" data-act="open-learn" data-id="${esc(k.id)}"><span class="tag">${esc(k.paper)}</span><h3>${esc(k.keyword)}</h3><p>${esc(k.points[0]||'')}</p><div class="km"><span>${esc((db.flags.kotd&&db.flags.kotd.why)||why(k))} · ${esc(k.subject)}</span><span class="go">Read${ic('chr',16)}</span></div></button>`:''}
  ${db.items.length?`<h2 class="sec">Progress</h2><div class="group"><div class="stats"><div><b>${tot.answered}</b><span>Answered</span></div><div><b>${tot.acc==null?'–':tot.acc+'%'}</b><span>Accuracy</span></div><div><b>${tot.mastered}</b><span>Mastered</span></div></div>
@@ -998,11 +1025,6 @@ function filterSheetHTML(){
  <div class="group">${filterRows('learn')}</div>
  <button class="btn dark wide" style="margin-top:18px" data-act="close-sheet" ${n?'':'disabled'}>${n?`Show ${n} keyword${n===1?'':'s'}`:'No keywords match'}</button>`;
 }
-function goalSheetHTML(){
- return `<div class="shd"><h3>Daily goal</h3><button class="ibtn" data-act="close-sheet" aria-label="Close" style="margin-right:-10px">${ic('x')}</button></div>
- <p class="note" style="margin:-6px 0 16px">Questions to answer each day. Your streak counts the days you reach it.</p>
- <div class="goalchips">${GOALS.map(g=>`<button class="chip ${g===db.goal?'on':''}" data-act="set-goal" data-v="${g}">${g}</button>`).join('')}</div>`;
-}
 
 /* ---------- views: practice ---------- */
 function tile(m,cls,icon,count,label,empty){
@@ -1085,7 +1107,7 @@ function viewSummary(){
  return `<div class="sess"><div class="sbody"><div class="shead"><span style="width:44px"></span><span class="spos">Complete</span><button class="ibtn" data-act="close-session" aria-label="Close">${ic('x')}</button></div>
  <div class="score"><span id="sc">${reduce?s.correct:0}</span><small> of ${n}</small></div>
  <p style="color:var(--ink2);font-size:18px">${msg}</p>
- <div class="sumpills"><span class="pill ${pct>=70?'green':pct>=40?'orange':'red'}">${pct}% correct</span>${s.best>=3?`<span class="pill orange">Best streak ${s.best}</span>`:''}${s.daily&&todayCount()>=db.goal?`<span class="pill green">Daily goal complete</span>`:''}</div>
+ <div class="sumpills"><span class="pill ${pct>=70?'green':pct>=40?'orange':'red'}">${pct}% correct</span>${s.best>=3?`<span class="pill orange">Best streak ${s.best}</span>`:''}${s.daily&&dqDone()?`<span class="pill green">Streak kept</span>`:''}</div>
  ${missed.length?`<h2 class="sec sm">Worth revisiting</h2><div class="group">${missed.map(x=>`<button class="row" data-act="open-learn" data-id="${esc(x.id)}"><div class="grow"><div class="t">${esc(x.keyword)}</div><div class="s">${esc(x.topic)}</div></div>${ic('chr',18)}</button>`).join('')}</div>`:''}
  </div>
  <div class="sbar">${missed.length?`<button class="btn soft" data-act="another" style="flex:1">Another set</button><button class="btn dark" data-act="again">Retry ${s.missed.length} missed</button>`:`<button class="btn soft" data-act="close-session" style="flex:1">Done</button><button class="btn dark" data-act="another">Another set</button>`}</div></div>`;
@@ -1369,7 +1391,7 @@ function addParsed(){
  syncQueue();paste='';persist();render({keep:true});
  const a=added.size,u=updated.size;toast(`${a?a+' keyword'+(a===1?'':'s')+' added':''}${a&&u?', ':''}${u?u+' keyword'+(u===1?'':'s')+' updated':''}${nq?` · ${nq} question${nq===1?'':'s'}`:''}${bad?` · ${bad} skipped`:''}`);
 }
-function backupObj(){return {app:'Nitya',formatVersion:6,exportedAt:new Date().toISOString(),items:db.items,saved:[...db.saved],seen:[...db.seen],read:[...db.read],srs:db.srs,qsrs:db.qsrs,daily:db.daily,goal:db.goal,flags:{meta:db.flags.meta||{},kh:db.flags.kh||[],rec:db.flags.rec||null,queue:db.flags.queue||[]}}}
+function backupObj(){return {app:'Nitya',formatVersion:6,exportedAt:new Date().toISOString(),items:db.items,saved:[...db.saved],seen:[...db.seen],read:[...db.read],srs:db.srs,qsrs:db.qsrs,daily:db.daily,goal:db.goal,flags:{meta:db.flags.meta||{},kh:db.flags.kh||[],rec:db.flags.rec||null,queue:db.flags.queue||[],dq:{from:dqState().from,days:dqState().days}}}}
 function restoreBackup(b){
  let add=0,upd=0;const now=Date.now(),map={};
  for(const raw of Array.isArray(b.items)?b.items:[]){
@@ -1390,7 +1412,7 @@ function restoreBackup(b){
  for(const k of db.seen)if(!db.srs[k])db.srs[k]={b:1,due:addDays(1),r:0,w:0,l:0};
  const d=legacyDaily(b.daily);
  for(const k of Object.keys(d)){const cur=db.daily[k]?.ids||[];const o=db.daily[k]||{};db.daily[k]={ids:uniq(cur.concat(d[k].ids)),r:Math.max(o.r||0,d[k].r||0),w:Math.max(o.w||0,d[k].w||0)}}
- if(b.flags&&typeof b.flags==='object'){const fm=db.flags.meta||(db.flags.meta={}),bm=b.flags.meta||{};for(const k of Object.keys(bm))if(!fm[k]&&ids.has(k))fm[k]=bm[k];if(!(db.flags.kh||[]).length&&Array.isArray(b.flags.kh))db.flags.kh=b.flags.kh.slice(-14);if(b.flags.rec&&typeof b.flags.rec==='object'){const a=db.flags.rec||{},c=b.flags.rec;db.flags.rec={s:Math.max(a.s||0,Number(c.s)||0),d:Math.max(a.d||0,Number(c.d)||0),dd:(a.d||0)>=(Number(c.d)||0)?a.dd:c.dd,w:Math.max(a.w||0,Number(c.w)||0)}}}
+ if(b.flags&&typeof b.flags==='object'){if(b.flags.dq&&typeof b.flags.dq==='object'){const q=dqState(),o=b.flags.dq,D=/^\d{4}-\d{2}-\d{2}$/;if(D.test(S(o.from))&&o.from<q.from)q.from=o.from;if(o.days&&typeof o.days==='object')for(const k of Object.keys(o.days))if(D.test(k))q.days[k]=1}const fm=db.flags.meta||(db.flags.meta={}),bm=b.flags.meta||{};for(const k of Object.keys(bm))if(!fm[k]&&ids.has(k))fm[k]=bm[k];if(!(db.flags.kh||[]).length&&Array.isArray(b.flags.kh))db.flags.kh=b.flags.kh.slice(-14);if(b.flags.rec&&typeof b.flags.rec==='object'){const a=db.flags.rec||{},c=b.flags.rec;db.flags.rec={s:Math.max(a.s||0,Number(c.s)||0),d:Math.max(a.d||0,Number(c.d)||0),dd:(a.d||0)>=(Number(c.d)||0)?a.dd:c.dd,w:Math.max(a.w||0,Number(c.w)||0)}}}
  if(b.flags&&Array.isArray(b.flags.queue)){const q=db.flags.queue||(db.flags.queue=[]);for(const e of b.flags.queue)if(e&&S(e.k)&&!q.some(x=>qn(x.k)===qn(e.k)))q.push({k:S(e.k),d:/^\d{4}-\d{2}-\d{2}$/.test(S(e.d))?e.d:todayKey()})}
  syncQueue();persist();return {add,upd};
 }
@@ -1500,7 +1522,7 @@ $('#shell').addEventListener('click',e=>{
  const a=b.dataset.act,id=b.dataset.id;
  switch(a){
   case 'theme':{const d=document.documentElement.dataset.theme==='dark'?'light':'dark';document.documentElement.dataset.theme=d;db.theme=d;persist();const m=document.querySelector('meta[name="theme-color"]');if(m)m.content=d==='dark'?'#0E0E10':'#F6F5F1';render({keep:true});break}
-  case 'daily':{const n=todayCount(),rem=Math.max(0,db.goal-n);startSession(pickSmart(rem||5),{mode:'mix',daily:true});break}
+  case 'daily':{if(dqDone()){startSession(pickSmart(5),{mode:'mix'});break}const u=dailyUnit();if(u)startSession([u],{mode:'daily',daily:true});break}
   case 'heat-range':heatR=b.dataset.v;heatOff=0;heatSel='';heatX=null;render({keep:true});break;
   case 'heat-nav':{const v=Number(b.dataset.v);heatOff=v===0?0:Math.min(0,heatOff+v);heatSel='';heatX=null;render({keep:true});break}
   case 'heat-cell':heatSel=heatSel===b.dataset.k?'':b.dataset.k;render({keep:true});break;
@@ -1517,8 +1539,6 @@ $('#shell').addEventListener('click',e=>{
   case 'q-rm':{const q=db.flags.queue||[],i=Number(b.dataset.i);if(q[i]){q.splice(i,1);persist();render({keep:true})}break}
   case 'q-same':{const q=db.flags.queue||[],i=Number(b.dataset.i);if(q[i]){q.splice(i,1);persist();render({keep:true});toast('Skipped')}break}
   case 'q-diff':{const e=(db.flags.queue||[])[Number(b.dataset.i)];if(e){delete e.m;delete e.mt;delete e.mid;delete e.r;persist();render({keep:true});toast('Kept in the queue')}break}
-  case 'goal-sheet':openSheet(goalSheetHTML());break;
-  case 'set-goal':db.goal=Number(b.dataset.v);persist();closeSheet();render({keep:true});toast(`Goal set to ${db.goal} a day`);break;
   case 'open-learn':learnF=newF();search='';searching=false;focusId=id;session=null;tab='learn';closeSheet();render();break;
   case 'paper-learn':learnF=newF();learnF.paper=b.dataset.v;search='';searching=false;session=null;tab='learn';scrollPos.learn=0;render();break;
   case 'save':toggleSave(id);break;
@@ -1583,7 +1603,7 @@ $('#shell').addEventListener('click',e=>{
   case 'sync-paste':navigator.clipboard.readText().then(t=>{let j;try{j=JSON.parse(t)}catch(_){}if(j&&Array.isArray(j.items))syncSheet(j);else toast('No sync data found on the clipboard.')}).catch(()=>toast('Couldn’t read the clipboard. Use Import sync file.'));break;
   case 'sync-go':syncApply();break;
   case 'reset-progress':openSheet(`<div class="shd"><h3>Reset progress?</h3></div><p class="note" style="margin:-6px 0 18px">Streaks, history and the review schedule go back to zero. Your keywords and saved items stay.</p><div class="sgrid" style="margin-top:0"><button class="btn red wide" data-act="reset-go">Reset progress</button><button class="btn soft wide" data-act="close-sheet">Cancel</button></div>`);break;
-  case 'reset-go':db.seen=new Set();db.read=new Set();db.srs={};db.qsrs={};db.daily={};db.flags.rec=null;db.resume='';persist();closeSheet();render({keep:true});toast('Progress reset');break;
+  case 'reset-go':db.seen=new Set();db.read=new Set();db.srs={};db.qsrs={};db.daily={};db.flags.rec=null;db.flags.dq=null;dqState();db.resume='';persist();closeSheet();render({keep:true});toast('Progress reset');break;
  }
 });
 $('#shell').addEventListener('change',e=>{
